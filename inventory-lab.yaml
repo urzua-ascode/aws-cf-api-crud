@@ -1,0 +1,163 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: "Lab 01: API Serverless Basica con DynamoDB"
+
+Resources:
+  # 1. Tabla de DynamoDB (Capa de Datos)
+  InventoryTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: SimpleInventory
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: itemId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: itemId
+          KeyType: HASH
+
+  # 2. Rol de IAM para Lambda (Seguridad)
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: DynamoDBAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:GetItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Scan
+                Resource: !GetAtt InventoryTable.Arn
+        - PolicyName: LoggingAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: "*"
+
+  # 3. Función Lambda (Lógica de Negocio)
+  InventoryFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Handler: index.handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Runtime: python3.9
+      Timeout: 10
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref InventoryTable
+      Code:
+        ZipFile: |
+          import json
+          import boto3
+          import os
+          from decimal import Decimal
+
+          dynamodb = boto3.resource('dynamodb')
+          table = dynamodb.Table(os.environ['TABLE_NAME'])
+
+          # Clase auxiliar para convertir Decimal a tipos JSON serializables
+          class DecimalEncoder(json.JSONEncoder):
+              def default(self, obj):
+                  if isinstance(obj, Decimal):
+                      return float(obj)
+                  return super(DecimalEncoder, self).default(obj)
+
+          def handler(event, context):
+              print("Evento recibido:", json.dumps(event))
+              http_method = event['httpMethod']
+              
+              try:
+                  if http_method == 'POST':
+                      body = json.loads(event['body'])
+                      table.put_item(Item=body)
+                      response_body = {'message': 'Item creado', 'item': body}
+                      
+                  elif http_method == 'GET':
+                      # Si hay param 'id', busca uno, sino escanea todo
+                      qs = event.get('queryStringParameters')
+                      if qs and 'itemId' in qs:
+                          response = table.get_item(Key={'itemId': qs['itemId']})
+                          response_body = response.get('Item', {})
+                      else:
+                          response = table.scan()
+                          response_body = response.get('Items', [])
+                  
+                  elif http_method == 'DELETE':
+                      qs = event.get('queryStringParameters')
+                      if qs and 'itemId' in qs:
+                          table.delete_item(Key={'itemId': qs['itemId']})
+                          response_body = {'message': 'Item eliminado'}
+                      else:
+                          return {'statusCode': 400, 'body': 'Falta itemId'}
+
+                  else:
+                      return {'statusCode': 405, 'body': 'Metodo no permitido'}
+
+                  return {
+                      'statusCode': 200,
+                      'body': json.dumps(response_body, cls=DecimalEncoder)
+                  }
+              except Exception as e:
+                  print(f"Error: {str(e)}")
+                  return {'statusCode': 500, 'body': json.dumps(str(e))}
+
+  # 4. API Gateway (Punto de Entrada)
+  InventoryApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: InventoryApi
+
+  ApiResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      ParentId: !GetAtt InventoryApi.RootResourceId
+      PathPart: items
+      RestApiId: !Ref InventoryApi
+
+  ApiMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      AuthorizationType: NONE
+      HttpMethod: ANY
+      ResourceId: !Ref ApiResource
+      RestApiId: !Ref InventoryApi
+      Integration:
+        IntegrationHttpMethod: POST
+        Type: AWS_PROXY
+        Uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${InventoryFunction.Arn}/invocations
+
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn: ApiMethod
+    Properties:
+      RestApiId: !Ref InventoryApi
+      StageName: prod
+
+  # 5. Permiso para que API Gateway invoque a Lambda
+  LambdaApiPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref InventoryFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${InventoryApi}/*/*/*
+
+Outputs:
+  ApiUrl:
+    Description: URL Base del API Gateway
+    Value: !Sub https://${InventoryApi}.execute-api.${AWS::Region}.amazonaws.com/prod/items
